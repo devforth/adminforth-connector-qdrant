@@ -4,6 +4,9 @@
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
   "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
   "homepage": "https://adminforth.dev/docs/tutorial/Plugins/connector-qdrant/",
   "publishConfig": {
     "access": "public"
@@ -24,15 +27,15 @@
   "license": "MIT",
   "description": "AI agent plugin for AdminForth with tool-based workflows and persistent chat sessions",
   "devDependencies": {
-    "@types/node": "latest",
-    "adminforth": "^4.7.3",
-    "semantic-release": "^24.2.1",
+    "@types/node": "^22.20.7",
+    "adminforth": "^4.28.3",
+    "semantic-release": "^25.0.9",
     "semantic-release-slack-bot": "^4.0.2",
-    "typescript": "^5.7.3"
+    "typescript": "^7.0.2"
   },
   "dependencies": {
-    "@qdrant/js-client-rest": "^1.18.0",
-    "dayjs": "^1.11.21"
+    "@qdrant/js-client-rest": "^1.20.0",
+    "dayjs": "^1.11.23"
   },
   "release": {
     "plugins": [

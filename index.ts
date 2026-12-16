@@ -7,7 +7,6 @@ import type {
 	AdminForthResourceColumn,
 	IAdminForthAndOrFilter,
 	IAdminForthDataSourceConnector,
-	IAdminForthSingleFilter,
 	IAdminForthSort,
 } from 'adminforth';
 import {
@@ -15,10 +14,10 @@ import {
 	AdminForthFilterOperators,
 	checkIfFieldIsInsideResourceColumns,
 	AdminForthSortDirections,
-  AdminForthBaseConnector
+  AdminForthBaseConnector,
+	walkFilter,
 } from 'adminforth';
 
-type QdrantMatchValue = string | number | boolean;
 type QdrantPointId = string | number;
 type QdrantPoint = {
 	id?: QdrantPointId;
@@ -26,8 +25,24 @@ type QdrantPoint = {
 	vector?: unknown;
 };
 
+// an empty "should" matches every point in Qdrant
+const MATCH_NOTHING = { has_id: [] };
+const RANGE_TYPES = [AdminForthDataTypes.INTEGER, AdminForthDataTypes.FLOAT, AdminForthDataTypes.DECIMAL, AdminForthDataTypes.DATE, AdminForthDataTypes.DATETIME];
+const UUID = /^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[0-9a-f]{32})$/i;
+
 class QdrantConnector extends AdminForthBaseConnector implements IAdminForthDataSourceConnector {
-	private static readonly MIN_SCROLL_PAGE_SIZE = 50;
+	filterCapabilities = {
+		contract: 1 as const,
+		operators: [
+			AdminForthFilterOperators.EQ, AdminForthFilterOperators.NE,
+			AdminForthFilterOperators.GT, AdminForthFilterOperators.GTE,
+			AdminForthFilterOperators.LT, AdminForthFilterOperators.LTE,
+			AdminForthFilterOperators.IN, AdminForthFilterOperators.NIN,
+			AdminForthFilterOperators.IS_EMPTY, AdminForthFilterOperators.IS_NOT_EMPTY,
+		],
+		arrayMembership: true,
+		insecureRawNoSQL: true,
+	};
 
 	async setupClient(url: string): Promise<void> {
 		const parsed = new URL(url);
@@ -42,52 +57,19 @@ class QdrantConnector extends AdminForthBaseConnector implements IAdminForthData
 		return resource.table;
 	}
 
-  // Qdrant point ids can be strings or numbers
-	private normalizePointId(value: any): QdrantPointId { 
+  // Qdrant point ids are unsigned integers or UUIDs, and has_id fails the whole request on anything else
+	private normalizePointId(value: any): QdrantPointId | null {
 		if (typeof value === 'number') {
-			return value;
+			return Number.isSafeInteger(value) && value >= 0 ? value : null;
 		}
 		if (typeof value === 'string') {
 			const trimmed = value.trim();
-			if (!trimmed) {
-				throw new Error('Qdrant point id cannot be empty');
-			}
-			if (/^-?\d+$/.test(trimmed) && Number.isSafeInteger(Number(trimmed))) {
+			if (/^\d+$/.test(trimmed) && Number.isSafeInteger(Number(trimmed))) {
 				return Number(trimmed);
 			}
-			return trimmed;
+			return UUID.test(trimmed) ? trimmed : null;
 		}
 		throw new Error(`Unsupported Qdrant point id type: ${typeof value}`);
-	}
-
-  // Checks if the filter is a simple equality filter on the 'id' 
-	private getSingleIdFilterValue(filter: IAdminForthAndOrFilter): QdrantPointId | undefined {
-		if (filter.operator !== AdminForthFilterOperators.AND || filter.subFilters.length !== 1) {
-			return undefined;
-		}
-
-		const single = filter.subFilters[0] as IAdminForthSingleFilter;
-		if (
-			single.field !== 'id'
-			|| single.operator !== AdminForthFilterOperators.EQ
-			|| single.rightField !== undefined
-			|| single.value === undefined
-		) {
-			return undefined;
-		}
-
-		return this.normalizePointId(single.value);
-	}
-
-  // check if we can use this filter in quadrant
-	private isLocalOnlyFilter(filter: IAdminForthSingleFilter | IAdminForthAndOrFilter): boolean {
-		const single = filter as IAdminForthSingleFilter;
-		if (single.field || single.insecureRawNoSQL !== undefined || single.insecureRawSQL !== undefined) {
-			return this.toQdrantFilter(filter) === undefined;
-		}
-
-		const complex = filter as IAdminForthAndOrFilter;
-		return complex.subFilters.some((subFilter) => this.isLocalOnlyFilter(subFilter));
 	}
 
   // get all collections
@@ -175,138 +157,83 @@ class QdrantConnector extends AdminForthBaseConnector implements IAdminForthData
 		return point.payload?.[fieldName] ?? null;
 	}
 
-  // for comparison purposes
-	private normalizeComparable(value: any): any {
-		if (Array.isArray(value)) {
-			return value.map((item) => this.normalizeComparable(item));
+	// quoted so that '.' and '[]' are not a nested path; Qdrant can't escape '"' inside quotes
+	private payloadKey(field: string): string {
+		if (field === 'payload' || field === 'vector' || /["\\]/.test(field)) {
+			throw new Error(`Qdrant connector can't filter or sort by '${field}'`);
 		}
-		if (value && typeof value === 'object') {
-			return JSON.stringify(value);
-		}
-		return value;
+		return `"${field}"`;
 	}
 
-  // compare actual and expected values based on the operator
-	private compareValues(operator: IAdminForthSingleFilter['operator'], actual: any, expected: any): boolean {
-		switch (operator) {
-			case AdminForthFilterOperators.EQ:
-				return this.normalizeComparable(actual) === this.normalizeComparable(expected);
-			case AdminForthFilterOperators.NE:
-				return this.normalizeComparable(actual) !== this.normalizeComparable(expected);
-			case AdminForthFilterOperators.GT:
-				return actual > expected;
-			case AdminForthFilterOperators.GTE:
-				return actual >= expected;
-			case AdminForthFilterOperators.LT:
-				return actual < expected;
-			case AdminForthFilterOperators.LTE:
-				return actual <= expected;
-			case AdminForthFilterOperators.LIKE:
-				return String(actual ?? '').includes(String(expected ?? ''));
-			case AdminForthFilterOperators.ILIKE:
-				return String(actual ?? '').toLowerCase().includes(String(expected ?? '').toLowerCase());
-			case AdminForthFilterOperators.IN:
-				return Array.isArray(expected) && expected.some((item) => this.normalizeComparable(item) === this.normalizeComparable(actual));
-			case AdminForthFilterOperators.NIN:
-				return Array.isArray(expected) && !expected.some((item) => this.normalizeComparable(item) === this.normalizeComparable(actual));
-			case AdminForthFilterOperators.IS_EMPTY:
-				return actual === null || actual === undefined || actual === '' || (Array.isArray(actual) && actual.length === 0);
-			case AdminForthFilterOperators.IS_NOT_EMPTY:
-				return !(actual === null || actual === undefined || actual === '' || (Array.isArray(actual) && actual.length === 0));
-			default:
-				return true;
-		}
-	}
-
-  // check if we can use this filter in quadrant
-	private matchesFilter(point: QdrantPoint, filter: IAdminForthSingleFilter | IAdminForthAndOrFilter): boolean {
-		const single = filter as IAdminForthSingleFilter;
-		if (single.field) {
-			const actual = this.getPointFieldValue(point, single.field);
-			const expected = single.rightField ? this.getPointFieldValue(point, single.rightField) : single.value;
-			return this.compareValues(single.operator, actual, expected);
-		}
-		if (single.insecureRawNoSQL !== undefined || single.insecureRawSQL !== undefined) {
-			return true;
-		}
-
-		const complex = filter as IAdminForthAndOrFilter;
-		if (complex.operator === AdminForthFilterOperators.AND) {
-			return complex.subFilters.every((subFilter) => this.matchesFilter(point, subFilter));
-		}
-		return complex.subFilters.some((subFilter) => this.matchesFilter(point, subFilter));
-	}
-
-  // transform input value to valid qdrant match value
-	private toQdrantMatchValue(value: any): QdrantMatchValue | QdrantMatchValue[] | undefined {
-		if (Array.isArray(value)) {
-			const arr = value.filter((v) => ['string', 'number', 'boolean'].includes(typeof v)) as QdrantMatchValue[];
-			return arr.length ? arr : undefined;
-		}
-		if (['string', 'number', 'boolean'].includes(typeof value)) {
-			return value as QdrantMatchValue;
-		}
-		return undefined;
-	}
-
-  // convert our filter format to qdrant filter format
-	private toQdrantFilter(filter: IAdminForthSingleFilter | IAdminForthAndOrFilter): any | undefined {
-		const single = filter as IAdminForthSingleFilter;
-		if (single.insecureRawNoSQL !== undefined) {
-			return single.insecureRawNoSQL;
-		}
-		if (single.insecureRawSQL !== undefined) {
-			return undefined;
-		}
-		if (single.field) {
-			if (single.rightField || single.field === 'id' || single.field === 'vector' || single.field === 'payload') {
-				return undefined;
+	private toQdrantFilter(filters: IAdminForthAndOrFilter, resource: AdminForthResource): any {
+		const columnType = (field: string) => resource.dataSourceColumns.find((column) => column.name === field)?.type;
+		const isRangeColumn = (field: string) => field !== 'id' && RANGE_TYPES.includes(columnType(field) as AdminForthDataTypes);
+		// core gives DECIMAL values as strings
+		const rangeValue = (field: string, value: any) => columnType(field) === AdminForthDataTypes.DECIMAL ? Number(value) : value;
+		// is_empty also matches [], is_null does not match a missing key, and with a payload index is_null also matches ['a', null]
+		const isNull = (field: string) => field === 'id' ? MATCH_NOTHING : {
+			should: [
+				{ must: [{ is_null: { key: this.payloadKey(field) } }, { is_empty: { key: this.payloadKey(field) } }] },
+				{ must_not: [{ key: this.payloadKey(field), values_count: { gte: 0 } }] },
+			],
+		};
+		const equals = (field: string, value: any) => {
+			if (field === 'id') {
+				const id = this.normalizePointId(value);
+				return id === null ? MATCH_NOTHING : { has_id: [id] };
 			}
-			const matchValue = this.toQdrantMatchValue(single.value);
-			switch (single.operator) {
-				case AdminForthFilterOperators.EQ:
-					if (matchValue !== undefined && !Array.isArray(matchValue)) {
-						return { must: [{ key: single.field, match: { value: matchValue } }] };
-					}
-					return undefined;
-				case AdminForthFilterOperators.NE:
-					if (matchValue !== undefined && !Array.isArray(matchValue)) {
-						return { must_not: [{ key: single.field, match: { value: matchValue } }] };
-					}
-					return undefined;
-				case AdminForthFilterOperators.IN:
-					if (Array.isArray(matchValue)) {
-						return { must: [{ key: single.field, match: { any: matchValue } }] };
-					}
-					return undefined;
-				case AdminForthFilterOperators.NIN:
-					if (Array.isArray(matchValue)) {
-						return { must_not: [{ key: single.field, match: { any: matchValue } }] };
-					}
-					return undefined;
-				case AdminForthFilterOperators.GT:
-					return { must: [{ key: single.field, range: { gt: single.value } }] };
-				case AdminForthFilterOperators.GTE:
-					return { must: [{ key: single.field, range: { gte: single.value } }] };
-				case AdminForthFilterOperators.LT:
-					return { must: [{ key: single.field, range: { lt: single.value } }] };
-				case AdminForthFilterOperators.LTE:
-					return { must: [{ key: single.field, range: { lte: single.value } }] };
-				default:
-					return undefined;
+			const key = this.payloadKey(field);
+			// match.value takes only strings, integers and booleans, and range compares datetimes by value
+			if (typeof value === 'number' || isRangeColumn(field)) {
+				return { key, range: { gte: rangeValue(field, value), lte: rangeValue(field, value) } };
 			}
-		}
+			if (typeof value === 'string' || typeof value === 'boolean') {
+				return { key, match: { value } };
+			}
+			throw new Error(`Qdrant connector can't compare '${field}' with a value of type ${typeof value}`);
+		};
+		const anyOf = (field: string, values: any[]) => [
+			...values.filter((value) => value !== null).map((value) => equals(field, value)),
+			...(values.includes(null) ? [isNull(field)] : []),
+		];
+		const unsupported = (what: string) => () => {
+			throw new Error(`Qdrant connector does not support ${what} filters`);
+		};
 
-		const complex = filter as IAdminForthAndOrFilter;
-		const subFilters = complex.subFilters.map((subFilter) => this.toQdrantFilter(subFilter)).filter(Boolean);
-
-		if (!subFilters.length) {
-			return undefined;
-		}
-		if (complex.operator === AdminForthFilterOperators.AND) {
-			return { must: subFilters };
-		}
-		return { should: subFilters, min_should: 1 };
+		return {
+			must: [walkFilter<any>(filters, {
+				and: (children) => ({ must: children }),
+				or: (children) => children.length ? { should: children } : MATCH_NOTHING,
+				compare: (field, operator, value) => {
+					if (value === null) {
+						return operator === AdminForthFilterOperators.EQ ? isNull(field)
+							: operator === AdminForthFilterOperators.NE ? { must_not: [isNull(field)] }
+							: MATCH_NOTHING;
+					}
+					if (operator === AdminForthFilterOperators.EQ) {
+						return equals(field, value);
+					}
+					if (operator === AdminForthFilterOperators.NE) {
+						return { must_not: [equals(field, value)] };
+					}
+					if (!isRangeColumn(field)) {
+						throw new Error(`Qdrant connector can't compare '${field}' with ${operator}`);
+					}
+					return { key: this.payloadKey(field), range: { [operator]: rangeValue(field, value) } };
+				},
+				in: (field, values) => {
+					const conditions = anyOf(field, values);
+					return conditions.length ? { should: conditions } : MATCH_NOTHING;
+				},
+				nin: (field, values) => ({ must_not: anyOf(field, values) }),
+				like: unsupported('like'),
+				ilike: unsupported('ilike'),
+				isEmpty: (field) => isNull(field),
+				isNotEmpty: (field) => ({ must_not: [isNull(field)] }),
+				fieldCompare: unsupported('rightField'),
+				rawNoSql: (query) => query,
+			})],
+		};
 	}
 
   // transform qdrant point to our record format  
@@ -354,7 +281,7 @@ class QdrantConnector extends AdminForthBaseConnector implements IAdminForthData
 		}
 
 		const fieldName = sort[0].field;
-		if (['id', 'payload', 'vector'].includes(fieldName)) {
+		if (['id', 'payload', 'vector'].includes(fieldName) || /["\\]/.test(fieldName)) {
 			return false;
 		}
 
@@ -381,22 +308,20 @@ class QdrantConnector extends AdminForthBaseConnector implements IAdminForthData
 	}
 
   // get scroll arguments for qdrant
-	private getScrollArgs(filters: IAdminForthAndOrFilter, limit: number, offset?: QdrantPointId) {
-		const qdrantFilter = this.toQdrantFilter(filters);
+	private getScrollArgs(resource: AdminForthResource, filters: IAdminForthAndOrFilter, limit: number) {
 		return {
 			limit,
-			...(offset !== undefined ? { offset } : {}),
-			...(qdrantFilter ? { filter: qdrantFilter } : {}),
+			filter: this.toQdrantFilter(filters, resource),
 			with_payload: true as const,
 			with_vector: true as const,
 		};
 	}
 
   // scroll request to qdrant
-	private async scrollPage(resource: AdminForthResource, filters: IAdminForthAndOrFilter, limit: number, sort: IAdminForthSort[], offset?: QdrantPointId): Promise<{ response: any; usedServerSort: boolean; }> {
+	private async scrollPage(resource: AdminForthResource, filters: IAdminForthAndOrFilter, limit: number, sort: IAdminForthSort[]): Promise<{ response: any; usedServerSort: boolean; }> {
 		const collectionName = this.getCollectionName(resource);
 		const canUseServerSort = this.canUseServerSideSort(resource, sort);
-		const baseArgs = this.getScrollArgs(filters, limit, offset);
+		const baseArgs = this.getScrollArgs(resource, filters, limit);
 
 		if (!canUseServerSort) {
 			return {
@@ -410,7 +335,7 @@ class QdrantConnector extends AdminForthBaseConnector implements IAdminForthData
 				response: await this.client.scroll(collectionName, {
 					...baseArgs,
 					order_by: {
-						key: sort[0].field,
+						key: this.payloadKey(sort[0].field),
 						direction: sort[0].direction === AdminForthSortDirections.asc ? 'asc' : 'desc',
 					},
 				}),
@@ -428,49 +353,6 @@ class QdrantConnector extends AdminForthBaseConnector implements IAdminForthData
 		}
 	}
 
-  // filter points based on our filter format
-	private filterPoints(points: QdrantPoint[], filters: IAdminForthAndOrFilter): QdrantPoint[] {
-		const qdrantFilter = this.toQdrantFilter(filters);
-		return qdrantFilter ? points : points.filter((point) => this.matchesFilter(point, filters));
-	}
-
-  //scroll pages and filter them until we have enough matches or no more data
-	private async collectMatchingPoints(resource: AdminForthResource, filters: IAdminForthAndOrFilter, sort: IAdminForthSort[], requiredMatches: number): Promise<{ points: QdrantPoint[]; usedServerSort: boolean; }> {
-		let offset: QdrantPointId | undefined;
-		let usedServerSort = false;
-		const points: QdrantPoint[] = [];
-		const pageSize = Math.max(requiredMatches, QdrantConnector.MIN_SCROLL_PAGE_SIZE);
-
-		while (points.length < requiredMatches) {
-			const page = await this.scrollPage(resource, filters, pageSize, sort, offset);
-			usedServerSort = page.usedServerSort;
-
-			const pagePoints = (page.response?.points ?? []) as QdrantPoint[];
-			points.push(...this.filterPoints(pagePoints, filters));
-
-			const nextOffset = page.response?.next_page_offset as QdrantPointId | undefined;
-			if (!nextOffset || pagePoints.length === 0) {
-				break;
-			}
-
-			offset = nextOffset;
-		}
-
-		return { points, usedServerSort };
-	}
-
-  // get records by direct ID
-	private async getDirectIdRecords(resource: AdminForthResource, pointId: QdrantPointId, sort: IAdminForthSort[]): Promise<any[]> {
-		const points = await this.client.retrieve(this.getCollectionName(resource), {
-			ids: [pointId],
-			with_payload: true,
-			with_vector: true,
-		});
-
-		const records = ((points ?? []) as QdrantPoint[]).map((point) => this.mapPointToRecord(resource, point));
-		return sort.length ? this.sortRecords(records, sort) : records;
-	}
-
 	async getDataWithOriginalTypes({ resource, limit, offset, sort, filters }: {
 		resource: AdminForthResource;
 		limit: number;
@@ -482,20 +364,8 @@ class QdrantConnector extends AdminForthBaseConnector implements IAdminForthData
 			throw new Error(`Invalid sort field: ${sort.find(s => !checkIfFieldIsInsideResourceColumns(s.field, resource))?.field}`);
 		}
 
-		const directId = this.getSingleIdFilterValue(filters);
-		if (directId !== undefined) {
-			const records = await this.getDirectIdRecords(resource, directId, sort);
-			return records.slice(offset, offset + limit);
-		}
-
-		const requestedLimit = Math.max(limit + offset, 1);
-		const localFilteringRequired = this.isLocalOnlyFilter(filters);
-		const result = localFilteringRequired
-			? await this.collectMatchingPoints(resource, filters, sort, requestedLimit)
-			: await this.scrollPage(resource, filters, requestedLimit, sort);
-		const points = 'points' in result ? result.points : this.filterPoints((result.response?.points ?? []) as QdrantPoint[], filters);
-
-		let records = points.map((point) => this.mapPointToRecord(resource, point));
+		const result = await this.scrollPage(resource, filters, Math.max(limit + offset, 1), sort);
+		let records = ((result.response?.points ?? []) as QdrantPoint[]).map((point) => this.mapPointToRecord(resource, point));
 		if (!result.usedServerSort) {
 			records = this.sortRecords(records, sort);
 		}
@@ -504,30 +374,15 @@ class QdrantConnector extends AdminForthBaseConnector implements IAdminForthData
 	}
 
 	async getCount({ resource, filters }: { resource: AdminForthResource; filters: IAdminForthAndOrFilter; }): Promise<number> {
-		const collectionName = this.getCollectionName(resource);
-		const directId = this.getSingleIdFilterValue(filters);
-
-		if (directId !== undefined) {
-			const points = await this.client.retrieve(collectionName, {
-				ids: [directId],
-				with_payload: false,
-				with_vector: false,
-			});
-			return (points ?? []).length;
+		const filterValidation = this.validateAndNormalizeFilters(filters, resource);
+		if (!filterValidation.ok) {
+			throw new Error(filterValidation.error);
 		}
-
-		const qdrantFilter = this.toQdrantFilter(filters);
-
-		if (qdrantFilter || filters.subFilters.length === 0) {
-			const result = await this.client.count(collectionName, {
-				...(qdrantFilter ? { filter: qdrantFilter } : {}),
-				exact: true,
-			});
-			return result.count ?? 0;
-		}
-
-		const allMatches = await this.collectMatchingPoints(resource, filters, [], Number.MAX_SAFE_INTEGER);
-		return allMatches.points.length;
+		const result = await this.client.count(this.getCollectionName(resource), {
+			filter: this.toQdrantFilter(filterValidation.normalizedFilters as IAdminForthAndOrFilter, resource),
+			exact: true,
+		});
+		return result.count ?? 0;
 	}
 
 	async getMinMaxForColumnsWithOriginalTypes({ resource, columns }: { resource: AdminForthResource; columns: AdminForthResourceColumn[]; }): Promise<{ [key: string]: { min: any; max: any; }; }> {

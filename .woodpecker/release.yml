@@ -5,6 +5,10 @@ clone:
       partial: false
       depth: 5
 
+services:
+  qdrant:
+    image: qdrant/qdrant:v1.15.5
+
 steps:
   init-secrets:
     when:
@@ -15,6 +19,18 @@ steps:
         from_secret: VAULT_TOKEN
     commands:
       - infisical export --domain https://vault.devforth.io/api --format=dotenv-export --env="prod" > /woodpecker/deploy.vault.env
+
+  test:
+    image: node:24-bookworm
+    when:
+      - event: [push, pull_request]
+    environment:
+      QDRANT_TEST_URL: qdrant://qdrant:6333
+    commands:
+      - corepack enable
+      - corepack install --global pnpm@11.24.0
+      - pnpm install
+      - pnpm test
 
   build:
     image: node:24-bookworm
